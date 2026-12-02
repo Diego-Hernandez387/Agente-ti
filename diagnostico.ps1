@@ -862,11 +862,11 @@ $barra.BackColor = $naranja
 $panel.Controls.Add($barra)
 
 $lblPie = New-Object System.Windows.Forms.Label
-$lblPie.Text = "Mesa de Ayuda`r`nScala Learning"
+$lblPie.Text = "Mesa de Ayuda`r`nScala Learning`r`nVersión $AgentVersion"
 $lblPie.ForeColor = $blanco
 $lblPie.Font = New-Object System.Drawing.Font("Segoe UI",9)
-$lblPie.Location = New-Object System.Drawing.Point(15,400)
-$lblPie.Size = New-Object System.Drawing.Size(165,40)
+$lblPie.Location = New-Object System.Drawing.Point(15,390)
+$lblPie.Size = New-Object System.Drawing.Size(165,60)
 $panel.Controls.Add($lblPie)
 
 $lblAli = New-Object System.Windows.Forms.Label
