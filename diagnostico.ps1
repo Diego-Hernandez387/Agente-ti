@@ -1,4 +1,4 @@
-# ============================================================
+﻿# ============================================================
 #  diagnostico.ps1  -  Agente de Diagnostico (ventana)
 #  Interfaz grafica para la mesa de ayuda.
 #  Se lanza desde "Agente de Diagnostico.bat" (que da permisos).
@@ -51,7 +51,7 @@ $IcoPath = Join-Path $env:AGENTE_DIR "asistente-ti.ico"
 # ############################################################
 #  CENTRALIZADOR (Fase 1) - deja CentralUrl vacio para desactivarlo
 # ############################################################
-$AgentVersion = "1.3.0"                     # version de este Agente
+$AgentVersion = "1.4.0"                     # version de este Agente
 $CentralUrl   = "https://agente-ti-centralizador.diego-hernandez.workers.dev"                          # ej. https://agente-ti-centralizador.TUSUB.workers.dev
 $ApiKey       = "a553e683916c4f708fba3fabd515f32036a2899c8a424483b0279c8b692c1ac2"              # clave de flota (igual a la del Worker)
 $HmacSecret   = "aacb2bb192ba4aeb97688c8e5f61d9d880c21bbb2e12469c9d3b4874ffc7c1a0"          # clave para firmar el cuerpo del reporte
@@ -125,11 +125,11 @@ function Reparar-Navegador {
         }
     }
     Log "[OK] Cookies y temporales borrados."
-    Log "Recuerda verificar que el navegador este actualizado."
+    Log "Recuerda verificar que el navegador esté actualizado."
 }
 
 function Reparar-Agente {
-    Log "Deteniendo el agente si esta corriendo..."
+    Log "Deteniendo el agente si está corriendo..."
     Stop-Process -Name ([IO.Path]::GetFileNameWithoutExtension($BaragentNombre)) -Force -ErrorAction SilentlyContinue
     $exe = $null
     if(Test-Path $BaragentExe){
@@ -145,7 +145,7 @@ function Reparar-Agente {
     }
     if(-not $exe){
         [System.Windows.Forms.MessageBox]::Show(
-            "EL APLICATIVO NO SE ENCUENTRA INSTALADO EN ESTE EQUIPO.`n`nPor favor comuniquese con el area de TI.",
+            "EL APLICATIVO NO SE ENCUENTRA INSTALADO EN ESTE EQUIPO.`n`nPor favor comuníquese con el área de TI.",
             "Aplicativo no encontrado",
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
@@ -167,26 +167,124 @@ function Obtener-Nircmd {
     } catch { Log ("[ERROR] " + $_.Exception.Message) }
 }
 
-function Reparar-Diadema {
-    if(-not (Test-Path $nircmd)){ Obtener-Nircmd }
-    if(-not (Test-Path $nircmd)){
-        Log "[X] No se pudo obtener el complemento de audio (posible antivirus)."
-        return
+# ---- Audio: fijar dispositivo predeterminado sin intervencion del usuario ----
+# Usa la interfaz IPolicyConfig de Windows (la misma que usa el panel de Sonido).
+$script:AudioApiOk = $false
+function Cargar-AudioApi {
+    if($script:AudioApiOk){ return }
+    if(([System.Management.Automation.PSTypeName]'AudioDefaultAT').Type){ $script:AudioApiOk = $true; return }
+    try {
+    Add-Type -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+[ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IPolicyConfigAT {
+    [PreserveSig] int GetMixFormat();
+    [PreserveSig] int GetDeviceFormat();
+    [PreserveSig] int ResetDeviceFormat();
+    [PreserveSig] int SetDeviceFormat();
+    [PreserveSig] int GetProcessingPeriod();
+    [PreserveSig] int SetProcessingPeriod();
+    [PreserveSig] int GetShareMode();
+    [PreserveSig] int SetShareMode();
+    [PreserveSig] int GetPropertyValue();
+    [PreserveSig] int SetPropertyValue();
+    [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string deviceId, int role);
+    [PreserveSig] int SetEndpointVisibility();
+}
+[ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")]
+class CPolicyConfigClientAT { }
+public static class AudioDefaultAT {
+    public static int Set(string deviceId) {
+        IPolicyConfigAT pc = (IPolicyConfigAT)new CPolicyConfigClientAT();
+        int hr = 0;
+        for (int role = 0; role < 3; role++) {
+            int r = pc.SetDefaultEndpoint(deviceId, role);
+            if (r != 0) { hr = r; }
+        }
+        return hr;
     }
-    Log "Quitando el silencio del sistema..."
-    & $nircmd mutesysvolume 0
-    Log "Subiendo el volumen a un nivel audible..."
-    & $nircmd setsysvolume 45000
+}
+"@
+    $script:AudioApiOk = $true
+    } catch {}
+}
+
+# Palabras con las que se reconoce una diadema por su nombre en Windows
+$PatronDiadema = 'USB|Headset|Auricular|Diadema|Jabra|Plantronics|Poly|Logitech|Sennheiser|EPOS|Genius|Microsoft LifeChat'
+
+function Buscar-Diademas {
+    # Devuelve los dispositivos de audio conectados (salida y microfono) que parecen diadema.
+    $res = @()
+    try {
+        $ends = Get-CimInstance Win32_PnPEntity -Filter "PNPClass='AudioEndpoint'" -ErrorAction Stop |
+                Where-Object { $_.Status -eq 'OK' }
+        foreach($e in $ends){
+            if(-not ($e.Name -match $PatronDiadema)){ continue }
+            if($e.Name -match 'Camera|Cámara|Camara|Webcam'){ continue }   # no confundir con el micro de la camara
+            # DeviceID = SWD\MMDEVAPI\{0.0.0.00000000}.{guid}  (0.0.0 = salida, 0.0.1 = microfono)
+            $id = ($e.DeviceID -split '\\')[-1]
+            $tipo = if($id -like '{0.0.1.*'){ 'microfono' } else { 'salida' }
+            $res += [pscustomobject]@{ Nombre = $e.Name; Id = $id; Tipo = $tipo }
+        }
+    } catch {}
+    return $res
+}
+
+function Reparar-Diadema {
+    $configurada = $false
+
     if($DiademaNombre){
-        Log "Fijando '$DiademaNombre' como dispositivo predeterminado..."
-        & $nircmd setdefaultsounddevice "$DiademaNombre" 1
-        & $nircmd setdefaultsounddevice "$DiademaNombre" 2
-        Log "[OK] Diadema configurada."
+        if(-not (Test-Path $nircmd)){ Obtener-Nircmd }
+        if(Test-Path $nircmd){
+            Log "Fijando '$DiademaNombre' como dispositivo predeterminado..."
+            & $nircmd setdefaultsounddevice "$DiademaNombre" 1
+            & $nircmd setdefaultsounddevice "$DiademaNombre" 2
+            $configurada = $true
+        }
+    } else {
+        Log "Buscando la diadema conectada..."
+        Cargar-AudioApi
+        $diademas = @(Buscar-Diademas)
+        if($diademas.Count -eq 0){
+            Log "[X] No se detecta ninguna diadema USB conectada."
+            Log "    Desconecte la diadema y conéctela en otro puerto USB, espere 10 segundos y vuelva a intentar."
+        } elseif(-not $script:AudioApiOk){
+            Log "[AVISO] Se detectó la diadema pero no se pudo fijar automáticamente."
+        } else {
+            foreach($tipo in 'salida','microfono'){
+                $d = $diademas | Where-Object { $_.Tipo -eq $tipo } | Select-Object -First 1
+                if(-not $d){ continue }
+                $etq = $(if($tipo -eq 'salida'){'audio'}else{'microfono'})
+                try {
+                    $hr = [AudioDefaultAT]::Set($d.Id)
+                    if($hr -eq 0){ Log ("[OK] Predeterminado para {0}: {1}" -f $etq, $d.Nombre); $configurada = $true }
+                    else { Log ("[AVISO] No se pudo fijar {0} (código {1})." -f $d.Nombre, $hr) }
+                } catch { Log ("[AVISO] No se pudo fijar {0}: {1}" -f $d.Nombre, $_.Exception.Message) }
+            }
+        }
+    }
+
+    # Volumen y silencio (complemento nircmd)
+    if(-not (Test-Path $nircmd)){ Obtener-Nircmd }
+    if(Test-Path $nircmd){
+        Log "Quitando el silencio del audio y del micrófono..."
+        & $nircmd mutesysvolume 0
+        & $nircmd mutesysvolume 0 default_record
+        Log "Subiendo el volumen a un nivel audible..."
+        & $nircmd setsysvolume 45000
+    } else {
+        Log "[AVISO] No se pudo obtener el complemento de volumen (posible antivirus). Revise el volumen a mano."
+    }
+
+    if($configurada){
+        Log "[OK] Diadema configurada. Haga una prueba de audio."
+        Log "Recuerde revisar el botón de silencio (MUTE) del cable de la diadema."
     } else {
         Log "Abriendo el panel de sonido para seleccionar la diadema a mano..."
         Start-Process control "mmsys.cpl"
         Mostrar-GuiaDiadema
-        Log "Se mostro la guia para seleccionar la diadema (USB Audio Device)."
+        Log "Se mostró la guía para seleccionar la diadema (USB Audio Device)."
     }
 }
 
@@ -350,14 +448,14 @@ function Mostrar-GuiaDiadema {
     $g.BackColor = $blanco
 
     $t = New-Object System.Windows.Forms.Label
-    $t.Text = "Se abrio la ventana de Sonido de Windows. Siga estos pasos:`r`n`r`n1. En la pestana 'Reproduccion', haga clic en 'USB Audio Device' (su diadema).`r`n2. Haga clic en el boton 'Predeterminar'.`r`n3. Haga clic en 'Aceptar' para cerrar la ventana de Sonido."
+    $t.Text = "Se abrió la ventana de Sonido de Windows. Siga estos pasos:`r`n`r`n1. En la pestaña 'Reproducción', haga clic en 'USB Audio Device' (su diadema).`r`n2. Haga clic en el botón 'Predeterminar'.`r`n3. Haga clic en 'Aceptar' para cerrar la ventana de Sonido."
     $t.Font = New-Object System.Drawing.Font("Segoe UI",10)
     $t.Location = New-Object System.Drawing.Point(20,15)
     $t.Size = New-Object System.Drawing.Size(450,175)
     $g.Controls.Add($t)
 
     $b = New-Object System.Windows.Forms.Label
-    $b.Text = "IMPORTANTE: revise el boton de silencio (MUTE) que va en el CABLE de la diadema. A veces esta activado sin darse cuenta."
+    $b.Text = "IMPORTANTE: revise el botón de silencio (MUTE) que va en el CABLE de la diadema. A veces está activado sin darse cuenta."
     $b.Font = New-Object System.Drawing.Font("Segoe UI",10,[System.Drawing.FontStyle]::Bold)
     $b.ForeColor = [System.Drawing.Color]::FromArgb(200,60,0)
     $b.Location = New-Object System.Drawing.Point(20,195)
@@ -381,41 +479,41 @@ function Mostrar-GuiaDiadema {
 }
 
 function Abrir-URL {
-    Log "Abriendo la pagina correcta de acceso..."
+    Log "Abriendo la página correcta de acceso..."
     Start-Process $UrlAccess
     Log "[OK] $UrlAccess"
-    Log "Si tambien sale 'pagina no encontrada', suele ser la IP publica"
-    Log "del modem (debe ser FIJA). Eso lo resuelve el proveedor."
+    Log "Si también sale 'página no encontrada', suele ser la IP pública"
+    Log "del módem (debe ser FIJA). Eso lo resuelve el proveedor."
 }
 
 function Reparar-Red {
-    Log "Reparando la red local (esto NO reinicia el modem fisico)..."
+    Log "Reparando la red local (esto NO reinicia el módem físico)..."
     $wifi = Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
             Where-Object { $_.Status -eq 'Up' -and $_.Name -match 'Wi-?Fi|Wireless|inalamb' }
-    if($wifi){ Log "[AVISO] Estas por Wi-Fi. Se recomienda cable de red." }
-    else     { Log "Conexion por cable detectada (recomendado)." }
+    if($wifi){ Log "[AVISO] Estás por Wi-Fi. Se recomienda cable de red." }
+    else     { Log "Conexión por cable detectada (recomendado)." }
     cmd /c "ipconfig /release"  | Out-Null
     cmd /c "ipconfig /renew"    | Out-Null
     cmd /c "ipconfig /flushdns" | Out-Null
     cmd /c "netsh winsock reset" | Out-Null
-    Log "[OK] Red local reparada. Si sigue fallando, reinicia el modem a mano."
+    Log "[OK] Red local reparada. Si sigue fallando, reinicia el módem a mano."
 }
 
 function Probar-Conexion {
-    Log "=== Diagnostico de red (solo mide, no cambia nada) ==="
+    Log "=== Diagnóstico de red (solo mide, no cambia nada) ==="
 
     # 1) Puerto (prueba rapida con limite de 3 segundos)
     Log ""
-    Log ("Probando el puerto {0} en {1} (max 3 seg) ..." -f $PuertoTest, $PuertoHost)
+    Log ("Probando el puerto {0} en {1} (máx 3 seg) ..." -f $PuertoTest, $PuertoHost)
     try{
         $cliente = New-Object System.Net.Sockets.TcpClient
         $iar = $cliente.BeginConnect($PuertoHost, $PuertoTest, $null, $null)
         $ok  = $iar.AsyncWaitHandle.WaitOne(3000, $false)
         if($ok -and $cliente.Connected){
             $cliente.EndConnect($iar)
-            Log ("[OK] El puerto {0} esta ABIERTO / habilitado." -f $PuertoTest)
+            Log ("[OK] El puerto {0} está ABIERTO / habilitado." -f $PuertoTest)
         } else {
-            Log ("[X] El puerto {0} esta CERRADO o no responde (timeout 3s)." -f $PuertoTest)
+            Log ("[X] El puerto {0} está CERRADO o no responde (timeout 3s)." -f $PuertoTest)
         }
         $cliente.Close()
     } catch { Log ("[X] No se pudo conectar al puerto {0}: " -f $PuertoTest) + $_.Exception.Message }
@@ -441,9 +539,9 @@ function Probar-Conexion {
             $prom = [math]::Round(($tiempos | Measure-Object -Average).Average,0)
             $min  = ($tiempos | Measure-Object -Minimum).Minimum
             $max  = ($tiempos | Measure-Object -Maximum).Maximum
-            Log ("[OK] Latencia -> promedio: {0} ms | minima: {1} ms | maxima: {2} ms" -f $prom, $min, $max)
+            Log ("[OK] Latencia -> promedio: {0} ms | mínima: {1} ms | máxima: {2} ms" -f $prom, $min, $max)
             Log ("     Paquetes: {0} enviados, {1} recibidos, {2} perdidos ({3}%)" -f $enviados, $recibidos, $perdidos, $pctPerd)
-            if($perdidos -gt 0){ Log "[X] Hay perdida de paquetes: la red esta inestable." }
+            if($perdidos -gt 0){ Log "[X] Hay pérdida de paquetes: la red está inestable." }
             if($prom -lt 60){ Log "   -> Latencia excelente." }
             elseif($prom -lt 150){ Log "   -> Latencia aceptable." }
             else { Log "   -> Latencia alta: puede causar cortes en la voz." }
@@ -488,6 +586,145 @@ function Mantenimiento-Completo {
     Log "[OK] Terminado."
 }
 
+function Diagnostico-Automatico {
+    # Revisa todo sin cambiar nada y recomienda que opcion usar.
+    # Indices de opciones: 1 navegador, 2 agente, 3 diadema, 5 internet, 7 mantenimiento
+    Log "=== Diagnóstico automático (solo revisa, no cambia nada) ==="
+    $recs = @()        # textos de recomendacion
+    $script:opcionRecomendada = -1
+
+    # 1) Internet y latencia
+    Log ""
+    Log "Revisando internet..."
+    $tiempos = @()
+    try {
+        $ping = New-Object System.Net.NetworkInformation.Ping
+        for($k=0; $k -lt 4; $k++){
+            try { $r = $ping.Send($PingHost, 1000); if($r.Status -eq 'Success'){ $tiempos += [int]$r.RoundtripTime } } catch {}
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+    } catch {}
+    if($tiempos.Count -eq 0){
+        Log "[X] Sin internet: no hay respuesta."
+        $recs += "Sin internet: use 'Internet lento o con fallos'. Si sigue igual, reinicie el módem."
+        if($script:opcionRecomendada -lt 0){ $script:opcionRecomendada = 5 }
+    } else {
+        $prom = [math]::Round(($tiempos | Measure-Object -Average).Average,0)
+        $perd = 4 - $tiempos.Count
+        if($perd -gt 0){
+            Log ("[X] Internet inestable: se perdieron {0} de 4 paquetes (latencia {1} ms)." -f $perd, $prom)
+            $recs += "Internet inestable: use 'Internet lento o con fallos'."
+            if($script:opcionRecomendada -lt 0){ $script:opcionRecomendada = 5 }
+        } elseif($prom -ge 150){
+            Log ("[X] Latencia alta: {0} ms (puede cortar la voz)." -f $prom)
+            $recs += "Latencia alta: use 'Internet lento o con fallos' y prefiera cable de red."
+            if($script:opcionRecomendada -lt 0){ $script:opcionRecomendada = 5 }
+        } else {
+            Log ("[OK] Internet funcionando (latencia {0} ms)." -f $prom)
+        }
+    }
+
+    # 2) Tipo de conexion
+    $wifi = Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
+            Where-Object { $_.Status -eq 'Up' -and $_.Name -match 'Wi-?Fi|Wireless|inalamb' }
+    if($wifi){ Log "[AVISO] Conectado por Wi-Fi. Se recomienda cable de red." ; $recs += "Está por Wi-Fi: si puede, conecte el cable de red." }
+    else     { Log "[OK] Conectado por cable." }
+
+    # 3) Servidor de la alianza
+    Log ("Revisando el servidor de {0} (puerto {1})..." -f $Alianza, $PuertoTest)
+    $abierto = $false
+    try {
+        $cli = New-Object System.Net.Sockets.TcpClient
+        $iar = $cli.BeginConnect($PuertoHost, $PuertoTest, $null, $null)
+        if($iar.AsyncWaitHandle.WaitOne(3000, $false) -and $cli.Connected){ $cli.EndConnect($iar); $abierto = $true }
+        $cli.Close()
+    } catch {}
+    if($abierto){ Log "[OK] El servidor de la alianza responde." }
+    else {
+        Log "[X] El servidor de la alianza NO responde."
+        $recs += "El servidor de $Alianza no responde desde este equipo: comuníquese con TI."
+    }
+
+    # 4) Aplicativo inConcert
+    $nomProc = [IO.Path]::GetFileNameWithoutExtension($BaragentNombre)
+    if(Get-Process -Name $nomProc -ErrorAction SilentlyContinue){
+        Log "[OK] El agente de inConcert está abierto."
+    } elseif(Test-Path $BaragentExe){
+        Log "[AVISO] El agente de inConcert está instalado pero no está abierto."
+        $recs += "El agente no está abierto: use 'El agente / aplicativo no abre'."
+        if($script:opcionRecomendada -lt 0){ $script:opcionRecomendada = 2 }
+    } else {
+        Log "[X] No se encuentra el agente de inConcert en la ruta habitual."
+        $recs += "No se encuentra el agente de inConcert: comuníquese con TI."
+    }
+
+    # 5) Diadema
+    $diademas = @(Buscar-Diademas)
+    if($diademas.Count -gt 0){
+        $nombres = ($diademas | Select-Object -ExpandProperty Nombre -Unique) -join '; '
+        Log ("[OK] Diadema detectada: " + $nombres)
+    } else {
+        Log "[X] No se detecta ninguna diadema USB."
+        $recs += "No se detecta la diadema: conéctela en otro puerto USB y use 'No me escuchan o no escucho (diadema)'."
+        if($script:opcionRecomendada -lt 0){ $script:opcionRecomendada = 3 }
+    }
+
+    # 6) Espacio en disco
+    try {
+        $disco = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'" -ErrorAction Stop
+        $libreGB = [math]::Round($disco.FreeSpace / 1GB, 1)
+        if($libreGB -lt 5){
+            Log ("[X] Poco espacio en disco: {0} GB libres." -f $libreGB)
+            $recs += "Poco espacio en disco: use 'Mantenimiento completo' y avise a TI."
+            if($script:opcionRecomendada -lt 0){ $script:opcionRecomendada = 7 }
+        } else { Log ("[OK] Espacio en disco: {0} GB libres." -f $libreGB) }
+    } catch {}
+
+    # 7) Memoria RAM
+    try {
+        $so = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $usoRam = [math]::Round((1 - $so.FreePhysicalMemory / $so.TotalVisibleMemorySize) * 100, 0)
+        if($usoRam -ge 90){
+            Log ("[AVISO] Memoria casi llena: {0}% en uso." -f $usoRam)
+            $recs += "Memoria casi llena: cierre programas y pestañas que no use."
+        } else { Log ("[OK] Memoria en uso: {0}%." -f $usoRam) }
+    } catch {}
+
+    # 8) Cache de navegadores
+    $bytesCache = 0
+    foreach($b in "$env:LOCALAPPDATA\Google\Chrome\User Data","$env:LOCALAPPDATA\Microsoft\Edge\User Data"){
+        if(-not (Test-Path $b)){ continue }
+        Get-ChildItem $b -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -eq 'Default' -or $_.Name -like 'Profile *' } | ForEach-Object {
+                $c = Join-Path $_.FullName 'Cache'
+                if(Test-Path $c){ $bytesCache += (Get-ChildItem $c -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
+            }
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+    $cacheMB = [math]::Round($bytesCache / 1MB, 0)
+    if($cacheMB -ge 1000){
+        Log ("[AVISO] Caché del navegador grande: {0} MB." -f $cacheMB)
+        $recs += "Caché del navegador grande: use 'Página en blanco o lentitud'."
+        if($script:opcionRecomendada -lt 0){ $script:opcionRecomendada = 1 }
+    } else { Log ("[OK] Caché del navegador: {0} MB." -f $cacheMB) }
+
+    # ---- Resumen ----
+    Log ""
+    $script:omitirAviso = $true
+    if($recs.Count -eq 0){
+        Log "Resultado: todo se ve bien. Si el problema sigue, elija la opción que lo describe."
+        [System.Windows.Forms.MessageBox]::Show("Todo se ve bien en este equipo.`n`nSi el problema continúa, elija la opción que mejor lo describe.","Diagnóstico automático",'OK','Information') | Out-Null
+    } else {
+        Log "Recomendaciones:"
+        foreach($t in $recs){ Log (" - " + $t) }
+        $msg = "Se encontró lo siguiente:`n`n" + (($recs | ForEach-Object { "- " + $_ }) -join "`n")
+        if($script:opcionRecomendada -ge 0){
+            $msg += "`n`nYa quedó seleccionada la opción recomendada. Pulse Ejecutar para aplicarla."
+        }
+        [System.Windows.Forms.MessageBox]::Show($msg,"Diagnóstico automático",'OK','Warning') | Out-Null
+    }
+}
+
 function Instalar-Tareas($self){
     # Se ejecuta UNA sola vez (primer arranque del Agente).
     # Crea: 1) limpieza al iniciar sesion  2) apagado a las 21:00
@@ -516,65 +753,81 @@ function Instalar-Tareas($self){
 # ============================================================
 if($env:MODO -eq 'LIMPIEZA'){
     Log "================================================================"
-    Log ("Limpieza automatica al inicio - " + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
+    Log ("Limpieza automática al inicio - " + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
     Log ("Equipo: $env:COMPUTERNAME")
     Mantenimiento-Completo
-    Log "--- Fin limpieza automatica ---"
+    Log "--- Fin limpieza automática ---"
     exit
 }
 
 # ============================================================
-#  PANTALLA INICIAL: seleccion de alianza
+#  PANTALLA INICIAL: seleccion de alianza (se recuerda)
 # ============================================================
-$fSel = New-Object System.Windows.Forms.Form
-$fSel.Text = "Seleccione su alianza"
-$fSel.Size = New-Object System.Drawing.Size(400,240)
-$fSel.StartPosition = "CenterScreen"
-$fSel.FormBorderStyle = "FixedDialog"
-$fSel.MaximizeBox = $false
-$fSel.MinimizeBox = $false
-$fSel.BackColor = $blanco
+$AlianzaFile = Join-Path $BaseDir "alianza.txt"
 
-$lblSel = New-Object System.Windows.Forms.Label
-$lblSel.Text = "Antes de comenzar, indique a que alianza pertenece:"
-$lblSel.Font = New-Object System.Drawing.Font("Segoe UI",10,[System.Drawing.FontStyle]::Bold)
-$lblSel.Location = New-Object System.Drawing.Point(25,25)
-$lblSel.Size = New-Object System.Drawing.Size(340,40)
-$fSel.Controls.Add($lblSel)
+function Elegir-Alianza($actual){
+    $fSel = New-Object System.Windows.Forms.Form
+    $fSel.Text = "Seleccione su alianza"
+    $fSel.Size = New-Object System.Drawing.Size(400,240)
+    $fSel.StartPosition = "CenterScreen"
+    $fSel.FormBorderStyle = "FixedDialog"
+    $fSel.MaximizeBox = $false
+    $fSel.MinimizeBox = $false
+    $fSel.TopMost = $true
+    $fSel.BackColor = $blanco
 
-$rbUni = New-Object System.Windows.Forms.RadioButton
-$rbUni.Text = "Uniminuto"
-$rbUni.Font = New-Object System.Drawing.Font("Segoe UI",11)
-$rbUni.Location = New-Object System.Drawing.Point(45,75)
-$rbUni.Size = New-Object System.Drawing.Size(300,28)
-$rbUni.Checked = $true
-$fSel.Controls.Add($rbUni)
+    $lblSel = New-Object System.Windows.Forms.Label
+    $lblSel.Text = "Indique a qué alianza pertenece (solo se pregunta una vez):"
+    $lblSel.Font = New-Object System.Drawing.Font("Segoe UI",10,[System.Drawing.FontStyle]::Bold)
+    $lblSel.Location = New-Object System.Drawing.Point(25,25)
+    $lblSel.Size = New-Object System.Drawing.Size(340,40)
+    $fSel.Controls.Add($lblSel)
 
-$rbOpm = New-Object System.Windows.Forms.RadioButton
-$rbOpm.Text = "OPM"
-$rbOpm.Font = New-Object System.Drawing.Font("Segoe UI",11)
-$rbOpm.Location = New-Object System.Drawing.Point(45,108)
-$rbOpm.Size = New-Object System.Drawing.Size(300,28)
-$fSel.Controls.Add($rbOpm)
+    $rbUni = New-Object System.Windows.Forms.RadioButton
+    $rbUni.Text = "Uniminuto"
+    $rbUni.Font = New-Object System.Drawing.Font("Segoe UI",11)
+    $rbUni.Location = New-Object System.Drawing.Point(45,75)
+    $rbUni.Size = New-Object System.Drawing.Size(300,28)
+    $fSel.Controls.Add($rbUni)
 
-$btnCont = New-Object System.Windows.Forms.Button
-$btnCont.Text = "Continuar"
-$btnCont.Font = New-Object System.Drawing.Font("Segoe UI",10,[System.Drawing.FontStyle]::Bold)
-$btnCont.ForeColor = $blanco
-$btnCont.BackColor = $naranja
-$btnCont.FlatStyle = "Flat"
-$btnCont.FlatAppearance.BorderSize = 0
-$btnCont.Location = New-Object System.Drawing.Point(130,155)
-$btnCont.Size = New-Object System.Drawing.Size(130,38)
-$btnCont.Add_Click({ $fSel.Tag = $(if($rbOpm.Checked){'OPM'}else{'Uniminuto'}); $fSel.Close() })
-$fSel.Controls.Add($btnCont)
-Redondear $btnCont 12
+    $rbOpm = New-Object System.Windows.Forms.RadioButton
+    $rbOpm.Text = "OPM"
+    $rbOpm.Font = New-Object System.Drawing.Font("Segoe UI",11)
+    $rbOpm.Location = New-Object System.Drawing.Point(45,108)
+    $rbOpm.Size = New-Object System.Drawing.Size(300,28)
+    $fSel.Controls.Add($rbOpm)
+    if($actual -eq 'OPM'){ $rbOpm.Checked = $true } else { $rbUni.Checked = $true }
 
-[void]$fSel.ShowDialog()
+    $btnCont = New-Object System.Windows.Forms.Button
+    $btnCont.Text = "Continuar"
+    $btnCont.Font = New-Object System.Drawing.Font("Segoe UI",10,[System.Drawing.FontStyle]::Bold)
+    $btnCont.ForeColor = $blanco
+    $btnCont.BackColor = $naranja
+    $btnCont.FlatStyle = "Flat"
+    $btnCont.FlatAppearance.BorderSize = 0
+    $btnCont.Location = New-Object System.Drawing.Point(130,155)
+    $btnCont.Size = New-Object System.Drawing.Size(130,38)
+    $btnCont.Add_Click({ $fSel.Tag = $(if($rbOpm.Checked){'OPM'}else{'Uniminuto'}); $fSel.Close() })
+    $fSel.Controls.Add($btnCont)
+    $fSel.AcceptButton = $btnCont
+    Redondear $btnCont 12
 
-# ---- Aplicar la alianza elegida ----
-if($fSel.Tag -eq 'OPM'){ $Alianza = 'OPM'; $PuertoHost = $IpOPM }
-else { $Alianza = 'Uniminuto'; $PuertoHost = $IpUniminuto }
+    [void]$fSel.ShowDialog()
+    $elegida = $(if($fSel.Tag){ $fSel.Tag } elseif($actual){ $actual } else { 'Uniminuto' })
+    try { Set-Content -Path $AlianzaFile -Value $elegida -Encoding ASCII } catch {}
+    return $elegida
+}
+
+function Aplicar-Alianza($a){
+    if($a -eq 'OPM'){ $script:Alianza = 'OPM'; $script:PuertoHost = $IpOPM }
+    else { $script:Alianza = 'Uniminuto'; $script:PuertoHost = $IpUniminuto }
+}
+
+# ---- Usar la alianza guardada; si no hay, preguntar ----
+$guardada = $null
+try { if(Test-Path $AlianzaFile){ $guardada = (Get-Content $AlianzaFile -Raw).Trim() } } catch {}
+if($guardada -notin @('Uniminuto','OPM')){ $guardada = Elegir-Alianza $null }
+Aplicar-Alianza $guardada
 
 # ============================================================
 #  VENTANA (interfaz grafica)
@@ -609,12 +862,33 @@ $barra.BackColor = $naranja
 $panel.Controls.Add($barra)
 
 $lblPie = New-Object System.Windows.Forms.Label
-$lblPie.Text = "Mesa de Ayuda`r`nScala Learning"
+$lblPie.Text = "Mesa de Ayuda`r`nScala Learning`r`nVersión $AgentVersion"
 $lblPie.ForeColor = $blanco
 $lblPie.Font = New-Object System.Drawing.Font("Segoe UI",9)
-$lblPie.Location = New-Object System.Drawing.Point(15,400)
-$lblPie.Size = New-Object System.Drawing.Size(165,40)
+$lblPie.Location = New-Object System.Drawing.Point(15,390)
+$lblPie.Size = New-Object System.Drawing.Size(165,60)
 $panel.Controls.Add($lblPie)
+
+$lblAli = New-Object System.Windows.Forms.Label
+$lblAli.Text = "Alianza:`r`n$Alianza"
+$lblAli.ForeColor = $blanco
+$lblAli.Font = New-Object System.Drawing.Font("Segoe UI",10,[System.Drawing.FontStyle]::Bold)
+$lblAli.Location = New-Object System.Drawing.Point(15,140)
+$lblAli.Size = New-Object System.Drawing.Size(165,40)
+$panel.Controls.Add($lblAli)
+
+$lnkAli = New-Object System.Windows.Forms.LinkLabel
+$lnkAli.Text = "Cambiar alianza"
+$lnkAli.Font = New-Object System.Drawing.Font("Segoe UI",9)
+$lnkAli.LinkColor = $naranja
+$lnkAli.ActiveLinkColor = $blanco
+$lnkAli.Location = New-Object System.Drawing.Point(15,182)
+$lnkAli.Size = New-Object System.Drawing.Size(165,22)
+$lnkAli.Add_LinkClicked({
+    Aplicar-Alianza (Elegir-Alianza $Alianza)
+    $lblAli.Text = "Alianza:`r`n$Alianza"
+})
+$panel.Controls.Add($lnkAli)
 
 # ---- Instruccion ----
 $lblInstr = New-Object System.Windows.Forms.Label
@@ -626,25 +900,26 @@ $form.Controls.Add($lblInstr)
 
 # ---- Opciones (radio buttons) ----
 $opciones = @(
-    "Pagina en blanco o lentitud",
+    "Diagnóstico automático (no sé qué pasa)",
+    "Página en blanco o lentitud",
     "El agente / aplicativo no abre",
     "No me escuchan o no escucho (diadema)",
-    "Pagina no encontrada (abrir acceso)",
+    "Página no encontrada (abrir acceso)",
     "Internet lento o con fallos",
-    "Probar conexion (latencia, velocidad, puerto $PuertoTest)",
+    "Probar conexión (latencia, velocidad, puerto $PuertoTest)",
     "Mantenimiento completo"
 )
 $radios = @()
-$y = 55
+$y = 52
 foreach($o in $opciones){
     $r = New-Object System.Windows.Forms.RadioButton
     $r.Text = $o
     $r.Font = New-Object System.Drawing.Font("Segoe UI",10)
     $r.Location = New-Object System.Drawing.Point(215,$y)
-    $r.Size = New-Object System.Drawing.Size(420,26)
+    $r.Size = New-Object System.Drawing.Size(420,25)
     $form.Controls.Add($r)
     $radios += $r
-    $y += 27
+    $y += 25
 }
 $radios[0].Checked = $true
 
@@ -655,8 +930,8 @@ $txtLog.ReadOnly = $true
 $txtLog.ScrollBars = "Vertical"
 $txtLog.BackColor = [System.Drawing.Color]::FromArgb(245,245,245)
 $txtLog.Font = New-Object System.Drawing.Font("Consolas",9)
-$txtLog.Location = New-Object System.Drawing.Point(215,258)
-$txtLog.Size = New-Object System.Drawing.Size(415,150)
+$txtLog.Location = New-Object System.Drawing.Point(215,256)
+$txtLog.Size = New-Object System.Drawing.Size(415,152)
 $form.Controls.Add($txtLog)
 
 # ---- Fila de botones (simetrica, bordes redondeados) ----
@@ -687,7 +962,7 @@ $btnResultado.FlatStyle = "Flat"
 $btnResultado.FlatAppearance.BorderSize = 0
 $btnResultado.Location = New-Object System.Drawing.Point(358,$btnY)
 $btnResultado.Size = New-Object System.Drawing.Size($btnW,$btnH)
-$btnResultado.Add_Click({ if(Test-Path $LogFile){ Start-Process notepad.exe $LogFile } else { [System.Windows.Forms.MessageBox]::Show("Aun no hay resultado. Ejecuta una opcion primero.","Resultado") | Out-Null } })
+$btnResultado.Add_Click({ if(Test-Path $LogFile){ Start-Process notepad.exe $LogFile } else { [System.Windows.Forms.MessageBox]::Show("Aún no hay resultado. Ejecuta una opcion primero.","Resultado") | Out-Null } })
 $form.Controls.Add($btnResultado)
 Redondear $btnResultado 12
 
@@ -706,14 +981,28 @@ $form.Controls.Add($btnCerrar)
 Redondear $btnCerrar 12
 
 # ---- Accion del boton Ejecutar ----
+# Opciones que interrumpen el trabajo: se pide confirmacion antes
+$avisos = @{
+    1 = "Se cerrarán TODOS los navegadores y se borrarán cookies e historial.`n`nTendrá que volver a iniciar sesión en las páginas.`n`n¿Desea continuar?"
+    2 = "Se cerrará y volverá a abrir el agente de inConcert.`n`nSi está en una llamada, termínela primero.`n`n¿Desea continuar?"
+    5 = "Se reiniciará la conexión de red: el internet se cortará unos segundos.`n`nNo lo use en medio de una llamada.`n`n¿Desea continuar?"
+    7 = "Se cerrarán TODOS los navegadores y se borrarán cookies e historial.`n`nTendrá que volver a iniciar sesión en las páginas.`n`n¿Desea continuar?"
+}
+
 $btnEjec.Add_Click({
+    $idx = 0
+    for($i=0; $i -lt $radios.Count; $i++){ if($radios[$i].Checked){ $idx = $i; break } }
+    if($avisos.ContainsKey($idx)){
+        $resp = [System.Windows.Forms.MessageBox]::Show($avisos[$idx], "Confirmar", 'YesNo', 'Question')
+        if($resp -ne [System.Windows.Forms.DialogResult]::Yes){ return }
+    }
     $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
     $btnEjec.Enabled = $false
     $txtLog.Clear()
     $script:errores = 0
+    $script:omitirAviso = $false
+    $script:opcionRecomendada = -1
     try{
-        $idx = 0
-        for($i=0; $i -lt $radios.Count; $i++){ if($radios[$i].Checked){ $idx = $i; break } }
         $sel = $radios[$idx].Text
 
         # ---- Encabezado del registro ----
@@ -721,19 +1010,20 @@ $btnEjec.Add_Click({
         Log ("Fecha:   " + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
         Log ("Equipo:  $env:COMPUTERNAME     Usuario: $env:USERNAME")
         Log ("Alianza: $Alianza  (servidor $PuertoHost)")
-        Log ("Sesion iniciada: " + $(if($sesion){$sesion.ToString('dd/MM/yyyy hh:mm tt')}else{'no disponible'}))
+        Log ("Sesión iniciada: " + $(if($sesion){$sesion.ToString('dd/MM/yyyy hh:mm tt')}else{'no disponible'}))
         Log ("Equipo encendido: " + $(if($boot){$boot.ToString('dd/MM/yyyy hh:mm tt')}else{'no disponible'}))
-        Log ("Accion:  $sel")
+        Log ("Acción:  $sel")
         Log "----------------------------------------------------------------"
 
         switch($idx){
-            0 { Reparar-Navegador }
-            1 { Reparar-Agente }
-            2 { Reparar-Diadema }
-            3 { Abrir-URL }
-            4 { Reparar-Red }
-            5 { Probar-Conexion }
-            6 { Mantenimiento-Completo }
+            0 { Diagnostico-Automatico }
+            1 { Reparar-Navegador }
+            2 { Reparar-Agente }
+            3 { Reparar-Diadema }
+            4 { Abrir-URL }
+            5 { Reparar-Red }
+            6 { Probar-Conexion }
+            7 { Mantenimiento-Completo }
         }
         Log ""
         Log "--- Proceso finalizado ---"
@@ -742,19 +1032,21 @@ $btnEjec.Add_Click({
     } finally {
         # ---- Resumen final ----
         Log ""
-        if($script:errores -gt 0){
+        if($script:errores -gt 0 -and -not $script:omitirAviso){
             Log "****************************************************************"
-            Log "  SE ENCONTRARON NOVEDADES / ERRORES DURANTE LA REVISION."
-            Log "  Por favor comuniquese con el area de TI."
+            Log "  SE ENCONTRARON NOVEDADES / ERRORES DURANTE LA REVISIÓN."
+            Log "  Por favor comuníquese con el área de TI."
             Log "****************************************************************"
             [System.Windows.Forms.MessageBox]::Show(
-                "Se encontraron novedades durante la revision.`n`nPor favor comuniquese con el area de TI.`n`nEl detalle quedo guardado en:`n$LogFile",
-                "Resultado de la revision",
+                "Se encontraron novedades durante la revisión.`n`nPor favor comuníquese con el área de TI.`n`nEl detalle quedó guardado en:`n$LogFile",
+                "Resultado de la revisión",
                 [System.Windows.Forms.MessageBoxButtons]::OK,
                 [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-        } else {
-            Log "Sin novedades: todo se ejecuto correctamente."
+        } elseif($script:errores -eq 0) {
+            Log "Sin novedades: todo se ejecutó correctamente."
         }
+        # Si el diagnostico automatico recomendo una opcion, dejarla seleccionada
+        if($script:opcionRecomendada -ge 0){ $radios[$script:opcionRecomendada].Checked = $true }
         Log ("Registro guardado en: " + $LogFile)
         Log ""
         # Reportar al centralizador la accion ejecutada (no bloquea)
@@ -771,7 +1063,7 @@ try { $sesion = (Get-Process explorer -ErrorAction Stop | Sort-Object StartTime 
 $txtBoot   = $(if($boot){ $boot.ToString("dd/MM/yyyy hh:mm tt") } else { "no disponible" })
 $txtSesion = $(if($sesion){ $sesion.ToString("dd/MM/yyyy hh:mm tt") } else { "no disponible" })
 $lblBoot = New-Object System.Windows.Forms.Label
-$lblBoot.Text = "Sesion iniciada: $txtSesion     |     Encendido: $txtBoot"
+$lblBoot.Text = "Sesión iniciada: $txtSesion     |     Encendido: $txtBoot"
 $lblBoot.Font = New-Object System.Drawing.Font("Segoe UI",8)
 $lblBoot.ForeColor = [System.Drawing.Color]::FromArgb(110,110,110)
 $lblBoot.Location = New-Object System.Drawing.Point(215,466)
@@ -802,13 +1094,13 @@ if($primeraVez){
     try { Set-Content -Path $marker -Value ("Instalado: " + (Get-Date)) -ErrorAction SilentlyContinue } catch {}
 
     [System.Windows.Forms.MessageBox]::Show(
-        "Listo. Se configuro este equipo:`n`n - Acceso directo 'Asistente TI' en el escritorio.`n - Limpieza automatica en cada inicio de sesion.`n - Apagado programado a las 9:00 pm (avisa 60 seg antes).`n - Se desactivo el Inicio rapido (apagados completos).`n`nIMPORTANTE: deja esta carpeta donde esta (no la muevas ni la borres); el acceso directo apunta aqui:`n$env:AGENTE_DIR",
-        "Configuracion completada",
+        "Listo. Se configuró este equipo:`n`n - Acceso directo 'Asistente TI' en el escritorio.`n - Limpieza automática en cada inicio de sesión.`n - Apagado programado a las 9:00 pm (avisa 60 seg antes).`n - Se desactivó el Inicio rápido (apagados completos).`n`nIMPORTANTE: deja esta carpeta donde está (no la muevas ni la borres); el acceso directo apunta aquí:`n$env:AGENTE_DIR",
+        "Configuración completada",
         [System.Windows.Forms.MessageBoxButtons]::OK,
         [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
 }
 } catch {
-    try { [System.Windows.Forms.MessageBox]::Show("No se pudo completar la configuracion automatica:`n`n" + $_.Exception.Message + "`n`nEl programa funcionara igual. Si continua, avisa a TI.","Aviso",'OK','Warning') | Out-Null } catch {}
+    try { [System.Windows.Forms.MessageBox]::Show("No se pudo completar la configuración automática:`n`n" + $_.Exception.Message + "`n`nEl programa funcionara igual. Si continua, avisa a TI.","Aviso",'OK','Warning') | Out-Null } catch {}
 }
 
 # ---- Centralizador: vaciar cola, buscar actualizacion y reportar inicio (no bloquea) ----
